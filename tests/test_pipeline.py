@@ -1,0 +1,201 @@
+"""End-to-end and I/O edge cases."""
+import json
+from datetime import timedelta
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from illiquid_val.cli import main
+from illiquid_val.curve import NelsonSiegelCurve
+from illiquid_val.data import DEFAULT_VALUATION_DATE as VD
+from illiquid_val.data import generate_universe, load_bonds, write_universe
+from illiquid_val.features import build_features, observed_spreads
+from illiquid_val.model import ConformalSpreadModel
+from illiquid_val.pipeline import VALUATION_COLUMNS, value_portfolio
+from illiquid_val.validate import validate_bonds
+
+
+@pytest.fixture(scope="module")
+def universe():
+    return generate_universe(n_issuers=500, seed=4)
+
+
+def test_cli_demo_end_to_end(tmp_path):
+    rc = main(["demo", "--data", str(tmp_path / "d"), "--out", str(tmp_path / "o"), "--issuers", "400"])
+    assert rc == 0
+    v = pd.read_csv(tmp_path / "o" / "valuations.csv")
+    metrics = json.loads((tmp_path / "o" / "metrics.json").read_text())
+    assert len(v) == metrics["timings"]["n_targets"] > 0
+    assert "evaluation" in metrics
+
+
+def test_price_interval_invariants(universe):
+    bonds, trades, _, _ = universe
+    v = value_portfolio(bonds, trades, VD).valuations
+    assert (v.price_lo <= v.clean_price + 1e-9).all()
+    assert (v.clean_price <= v.price_hi + 1e-9).all()
+    assert (v.price_lo >= 0).all()
+    # every non-traded bond is valued exactly once; no traded bond is re-valued
+    assert v.bond_id.is_unique
+    assert set(v.bond_id) == set(bonds.bond_id) - set(trades.bond_id)
+    assert (v.mod_duration > 0).all() and np.isfinite(v.ytm).all()
+
+
+def test_duplicate_and_garbage_trades_are_handled(universe):
+    bonds, trades, _, _ = universe
+    dirty = pd.concat([
+        trades,
+        trades.head(20).assign(clean_price=lambda d: d.clean_price + 0.01),  # duplicate prints
+        pd.DataFrame({"bond_id": ["NOPE1", trades.bond_id[0]], "clean_price": [100.0, np.nan]}),
+        pd.DataFrame({"bond_id": [trades.bond_id[1]], "clean_price": [-5.0]}),
+    ])
+    s = observed_spreads(bonds, dirty, VD, NelsonSiegelCurve())
+    assert s.index.is_unique and np.isfinite(s).all()
+    assert "NOPE1" not in s.index
+
+
+def test_load_bonds_validates_schema(tmp_path, universe):
+    bonds = universe[0]
+    bonds.drop(columns=["rating"]).to_csv(tmp_path / "a.csv", index=False)
+    with pytest.raises(ValueError, match="missing columns"):
+        load_bonds(tmp_path / "a.csv")
+    pd.concat([bonds, bonds.head(1)]).to_csv(tmp_path / "b.csv", index=False)
+    with pytest.raises(ValueError, match="duplicate"):
+        load_bonds(tmp_path / "b.csv")
+
+
+def test_generated_csv_round_trip(tmp_path):
+    write_universe(tmp_path, n_issuers=50, seed=1)
+    b = load_bonds(tmp_path / "bonds.csv")
+    assert len(b) > 0 and b.maturity.map(lambda d: d > VD).all()
+
+
+# ---------------------------------------------------------------- bad rows never sink the run
+@pytest.fixture(scope="module")
+def small_universe():
+    return generate_universe(n_issuers=150, seed=4)
+
+
+BAD_ROWS = [
+    ("maturity", VD - timedelta(days=10), "matured"),
+    ("maturity", VD, "matured"),
+    ("maturity", "not-a-date", "non-ISO maturity"),
+    ("maturity", VD + timedelta(days=365 * 400), "term exceeds"),
+    ("issue_date", VD + timedelta(days=10), "not yet issued"),
+    ("issue_date", None, "issue_date"),
+    ("coupon_rate", np.nan, "coupon_rate"),
+    ("coupon_rate", 8.5, "coupon_rate"),  # percent instead of decimal
+    ("coupon_rate", -0.01, "coupon_rate"),
+    ("frequency", 3, "frequency"),
+    ("day_count", "ACT/ACT", "unknown day_count"),
+    ("rating", "ZZZ", "unknown rating"),
+    ("issue_size_cr", 0.0, "issue_size_cr"),
+    ("issuer_id", None, "issuer_id"),
+]
+
+
+def _corrupt(bonds, index, column, value):
+    out = bonds.copy()
+    out[column] = out[column].astype(object)
+    out.loc[index, column] = value
+    return out
+
+
+@pytest.mark.parametrize("column,value,reason", BAD_ROWS)
+def test_one_bad_bond_is_rejected_and_the_rest_are_valued(small_universe, column, value, reason):
+    bonds, trades, _, _ = small_universe
+    victim = bonds.index[~bonds.bond_id.isin(trades.bond_id)][0]
+    res = value_portfolio(_corrupt(bonds, victim, column, value), trades, VD)
+    assert list(res.rejected.bond_id) == [bonds.bond_id[victim]]
+    assert reason in res.rejected.reason.iloc[0]
+    assert set(res.valuations.bond_id) == set(bonds.bond_id) - set(trades.bond_id) - {bonds.bond_id[victim]}
+    assert np.isfinite(res.valuations[["clean_price", "price_lo", "price_hi"]].to_numpy(float)).all()
+
+
+def test_bad_traded_bond_is_rejected_and_its_trade_ignored(universe):
+    bonds, trades, _, _ = universe
+    victim = bonds.index[bonds.bond_id == trades.bond_id[0]][0]
+    res = value_portfolio(_corrupt(bonds, victim, "maturity", VD), trades, VD)
+    assert trades.bond_id[0] not in res.train_spreads.index
+    assert len(res.rejected) == 1
+
+
+def test_all_reasons_reported(universe):
+    bad = _corrupt(universe[0].head(1), 0, "rating", "ZZZ")
+    bad = _corrupt(bad, 0, "frequency", 5)
+    valid, rejected = validate_bonds(bad, VD)
+    assert valid.empty
+    assert "rating" in rejected.reason[0] and "frequency" in rejected.reason[0]
+
+
+def test_every_bond_traded_gives_empty_valuations(universe):
+    bonds, trades, _, _ = universe
+    v = value_portfolio(bonds[bonds.bond_id.isin(trades.bond_id)], trades, VD).valuations
+    assert v.empty and list(v.columns) == VALUATION_COLUMNS
+
+
+def test_no_trades_fails_with_clear_message(universe):
+    bonds, trades, _, _ = universe
+    with pytest.raises(ValueError, match="at least 50 traded bonds"):
+        value_portfolio(bonds, trades.head(0), VD)
+
+
+def test_text_price_is_dropped(universe):
+    bonds, trades, _, _ = universe
+    dirty = trades.astype({"clean_price": object})
+    dirty.loc[0, "clean_price"] = "N/A"
+    s = observed_spreads(validate_bonds(bonds, VD)[0], dirty, VD, NelsonSiegelCurve())
+    assert dirty.bond_id[0] not in s.index and len(s) == len(trades) - 1
+
+
+# ---------------------------------------------------------------- files, determinism
+def test_cli_on_external_data_without_truth_and_with_bad_rows(tmp_path):
+    write_universe(tmp_path / "d", n_issuers=200, seed=3)
+    (tmp_path / "d" / "truth.csv").unlink()
+    bonds = pd.read_csv(tmp_path / "d" / "bonds.csv").astype({"maturity": object, "coupon_rate": object})
+    bonds.loc[0, "maturity"] = "31/31/2030"
+    bonds.loc[1, "coupon_rate"] = "abc"
+    bonds.to_csv(tmp_path / "d" / "bonds.csv", index=False)
+    assert main(["value", "--data", str(tmp_path / "d"), "--out", str(tmp_path / "o")]) == 0
+    metrics = json.loads((tmp_path / "o" / "metrics.json").read_text())
+    assert "evaluation" not in metrics and metrics["timings"]["n_rejected"] == 2
+    rejected = pd.read_csv(tmp_path / "o" / "rejected.csv")
+    assert set(rejected.bond_id) == set(bonds.bond_id[:2])
+
+
+def test_same_seed_gives_byte_identical_output(tmp_path):
+    write_universe(tmp_path / "d", n_issuers=300, seed=9)
+    for name in ("a", "b"):
+        assert main(["value", "--data", str(tmp_path / "d"), "--out", str(tmp_path / name)]) == 0
+    for f in ("valuations.csv", "rejected.csv"):
+        assert (tmp_path / "a" / f).read_bytes() == (tmp_path / "b" / f).read_bytes()
+
+
+# ---------------------------------------------------------------- statistical claims, end to end
+def test_price_interval_coverage_end_to_end():
+    """The headline claim is about prices; average over universes to damp sampling noise."""
+    coverage = []
+    for seed in (51, 52, 53):
+        bonds, trades, truth, _ = generate_universe(n_issuers=900, seed=seed)
+        v = value_portfolio(bonds, trades, VD, seed=seed).valuations.set_index("bond_id")
+        y = truth.set_index("bond_id").clean_price.loc[v.index]
+        coverage.append(((y >= v.price_lo) & (y <= v.price_hi)).mean())
+    assert 0.86 <= np.mean(coverage) <= 0.95, coverage
+
+
+def test_shift_correction_improves_coverage_under_strong_selection_bias():
+    """With selection bias doubled, weighting must help on average (not in every single universe)."""
+    curve, weighted, unweighted = NelsonSiegelCurve(), [], []
+    for seed in range(40, 48):
+        bonds, trades, truth, _ = generate_universe(n_issuers=900, seed=seed, selection_strength=2.0)
+        s = observed_spreads(bonds, trades, VD, curve)
+        y = observed_spreads(bonds, truth, VD, curve)
+        F = build_features(bonds, s, VD, curve)
+        X = F.loc[y.index]
+        m = ConformalSpreadModel(seed=seed).fit(F.loc[s.index], s, X)
+        for flag, bucket in ((True, weighted), (False, unweighted)):
+            p = m.predict(X, weighted=flag)
+            bucket.append(((y >= p.spread_lo) & (y <= p.spread_hi)).mean())
+    assert np.mean(weighted) >= 0.87, weighted
+    assert np.mean(weighted) - np.mean(unweighted) >= 0.008, (weighted, unweighted)
