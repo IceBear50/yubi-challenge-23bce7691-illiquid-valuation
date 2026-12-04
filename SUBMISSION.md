@@ -46,13 +46,13 @@ Price space: coverage 0.899, MAE 1.57 per 100 face. Calibration tracks the diago
 
 ## 7. Trade-Offs & Scalability Limits
 - The guarantee is marginal, and approximate with estimated weights. Smaller universes (900 issuers, seeds 40–47) range 0.85–0.92. With doubled selection bias, mean coverage is 0.887 weighted vs 0.871 unweighted.
-- Weights are clipped to [0.02, 50]: a little bias for much lower variance.
-- The benchmark curve is treated as known; its uncertainty is not propagated.
+- Weights clipped to [0.02, 50]: slight bias, much lower variance.
+- Benchmark curve assumed known.
 - Data are synthetic (no public data shows what an illiquid bond would have traded at), with selection bias, heteroscedastic Student-t noise and inverted high-yield curves.
-- **At 10× scale** the bottleneck is per-bond Python loops (pricing, issuer comparables). Fix: a vectorised cash-flow matrix (NumPy/Numba), a groupby issuer curve, and partitioning by issuer across workers. Calibration is O(n log n), cheap to refresh intraday.
+- **At 10× scale** the bottleneck is per-bond Python loops (pricing, issuer comparables). Fix: a vectorised cash-flow matrix (NumPy/Numba), a groupby issuer curve, and partitioning by issuer across workers.
 
 ## 8. AI Assistance Audit Log
-Tools used: Claude (Anthropic) for scaffolding, code and test generation; every output was reviewed and run.
+Tools: Claude (Anthropic) for code and test generation.
 
 1. **Wrong test expectation:** AI asserted a 92/184-day stub, but the leap-year period is 182 days. The pricer was right; I fixed the test.
 2. **Incomplete lockfile:** two transitive dependencies were missing; a clean-venv `pip check` caught it.
