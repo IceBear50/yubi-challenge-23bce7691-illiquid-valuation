@@ -74,6 +74,16 @@ def weighted_conformal_quantiles(scores: np.ndarray, w_cal: np.ndarray, w_test: 
     return out
 
 
+def effective_sample_size(w_cal: np.ndarray, w_test: np.ndarray) -> np.ndarray:
+    """Kish effective sample size of the weighted calibration set seen by each target.
+
+    The target itself carries mass ``w_test``. Equal weights give n + 1; one dominant weight gives ~1,
+    i.e. the conformal quantile for that target rests on almost no calibration evidence.
+    """
+    w_test = np.asarray(w_test, dtype=float)
+    return (w_cal.sum() + w_test) ** 2 / ((w_cal ** 2).sum() + w_test ** 2)
+
+
 def _hgb(loss: str, seed: int, quantile: float | None = None) -> HistGradientBoostingRegressor:
     kw = dict(loss=loss, learning_rate=0.05, max_iter=400, max_leaf_nodes=15, min_samples_leaf=20,
               l2_regularization=1.0, categorical_features=[FEATURES.index(c) for c in CATEGORICAL],
@@ -147,21 +157,24 @@ class ConformalSpreadModel:
         if weighted and self.shift_clf_ is None:
             raise ValueError("weighted prediction requested but no shift classifier was fitted")
         if len(X) == 0:
-            return pd.DataFrame({c: pd.Series(dtype=float) for c in ("spread_lo", "spread", "spread_hi", "qhat")}
+            return pd.DataFrame({c: pd.Series(dtype=float) for c in ("spread_lo", "spread", "spread_hi", "qhat", "ess")}
                                 | {"unbounded": pd.Series(dtype=bool)}, index=X.index)
         Xa = X[FEATURES].to_numpy()
         lo, hi = self._raw_bounds(Xa)
         if weighted:
-            qhat = weighted_conformal_quantiles(self.cal_scores_, self.w_cal_, self._weights(Xa), alpha)
+            w_test = self._weights(Xa)
+            qhat = weighted_conformal_quantiles(self.cal_scores_, self.w_cal_, w_test, alpha)
+            ess = effective_sample_size(self.w_cal_, w_test)
         else:
             qhat = np.full(len(X), conformal_quantile(self.cal_scores_, alpha))
+            ess = np.full(len(X), float(self.n_cal_))
         zlo, zhi = lo - qhat, hi + qhat
         zpt = np.clip(self.point_.predict(Xa), zlo, zhi)  # invariant: lower <= point <= upper
         # z-space floor keeps spread > -SHIFT; +inf qhat -> unbounded upper spread
         zlo = np.maximum(zlo, np.log(1e-6))
         return pd.DataFrame({
             "spread_lo": from_z(zlo), "spread": from_z(zpt), "spread_hi": from_z(zhi),
-            "qhat": qhat, "unbounded": ~np.isfinite(qhat),
+            "qhat": qhat, "ess": ess, "unbounded": ~np.isfinite(qhat),
         }, index=X.index)
 
 

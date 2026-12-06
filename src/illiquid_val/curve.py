@@ -16,6 +16,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize_scalar
 
+from .validate import read_csv
+
 TAU_RANGE = (0.25, 10.0)  # wider than this the loadings become collinear and extrapolate wildly
 MIN_POINTS = 4
 SANE_YIELDS = (-0.05, 0.50)
@@ -76,7 +78,7 @@ def fit_nelson_siegel(tenors, yields) -> tuple[NelsonSiegelCurve, float]:
 
 def load_curve(path: Path) -> tuple[NelsonSiegelCurve, float]:
     """Read ``tenor_years, yield`` points and fit them."""
-    df = pd.read_csv(path)
+    df = read_csv(path)
     missing = {"tenor_years", "yield"} - set(df.columns)
     if missing:
         raise ValueError(f"curve file missing columns: {sorted(missing)}")

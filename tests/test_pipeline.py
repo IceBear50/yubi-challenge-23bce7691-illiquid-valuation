@@ -1,6 +1,8 @@
 """End-to-end and I/O edge cases."""
+import codecs
 import json
 from datetime import timedelta
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -11,8 +13,8 @@ from illiquid_val.curve import NelsonSiegelCurve, fit_nelson_siegel, load_curve
 from illiquid_val.data import DEFAULT_VALUATION_DATE as VD
 from illiquid_val.data import generate_universe, load_bonds, write_universe
 from illiquid_val.features import build_features, observed_spreads
-from illiquid_val.model import ConformalSpreadModel
-from illiquid_val.pipeline import VALUATION_COLUMNS, value_portfolio
+from illiquid_val.model import ConformalSpreadModel, effective_sample_size
+from illiquid_val.pipeline import MIN_ESS, VALUATION_COLUMNS, value_portfolio, wilson_interval
 from illiquid_val.validate import validate_bonds
 
 
@@ -67,8 +69,8 @@ def test_load_bonds_validates_schema(tmp_path, universe):
 
 def test_generated_csv_round_trip(tmp_path):
     write_universe(tmp_path, n_issuers=50, seed=1)
-    b = load_bonds(tmp_path / "bonds.csv")
-    assert len(b) > 0 and b.maturity.map(lambda d: d > VD).all()
+    valid, rejected = validate_bonds(load_bonds(tmp_path / "bonds.csv"), VD)
+    assert len(valid) > 0 and rejected.empty and valid.maturity.map(lambda d: d > VD).all()
 
 
 # ---------------------------------------------------------------- bad rows never sink the run
@@ -88,7 +90,7 @@ BAD_ROWS = [
     ("coupon_rate", 8.5, "coupon_rate"),  # percent instead of decimal
     ("coupon_rate", -0.01, "coupon_rate"),
     ("frequency", 3, "frequency"),
-    ("day_count", "ACT/ACT", "unknown day_count"),
+    ("day_count", "XYZ/999", "unknown day_count"),
     ("rating", "ZZZ", "unknown rating"),
     ("issue_size_cr", 0.0, "issue_size_cr"),
     ("issuer_id", None, "issuer_id"),
@@ -173,6 +175,7 @@ def test_same_seed_gives_byte_identical_output(tmp_path):
 
 
 # ---------------------------------------------------------------- statistical claims, end to end
+@pytest.mark.slow
 def test_price_interval_coverage_end_to_end():
     """The headline claim is about prices; average over universes to damp sampling noise."""
     coverage = []
@@ -184,6 +187,7 @@ def test_price_interval_coverage_end_to_end():
     assert 0.86 <= np.mean(coverage) <= 0.95, coverage
 
 
+@pytest.mark.slow
 def test_shift_correction_improves_coverage_under_strong_selection_bias():
     """With selection bias doubled, weighting must help on average (not in every single universe)."""
     curve, weighted, unweighted = NelsonSiegelCurve(), [], []
@@ -247,3 +251,83 @@ def test_curve_file_makes_a_low_rate_market_work(tmp_path):
     (tmp_path / "d" / "curve.csv").unlink()  # the default curve is far too high for this market
     with pytest.raises(ValueError, match="supply curve.csv"):
         main(args)
+
+
+# ---------------------------------------------------------------- messy spellings, ESS, Wilson
+def test_messy_spellings_give_identical_valuations(small_universe):
+    """Same bonds written the way term sheets write them must be valued exactly as the clean file."""
+    bonds, trades, _, _ = small_universe
+    messy = bonds.copy()
+    messy["rating"] = messy.rating.map(lambda r: f"[ICRA]{r} (CE)")
+    messy["day_count"] = messy.day_count.map({"ACT/365F": "Actual/365 (Fixed)", "ACT/ACT-ICMA": "ACT/ACT",
+                                              "30/360": "30U/360", "ACT/360": "actual/360",
+                                              "30E/360": "Eurobond basis"})
+    messy["frequency"] = messy.frequency.map({1: "Annual", 2: "Semi-Annual", 4: "Quarterly", 12: "Monthly"})
+    messy["coupon_rate"] = messy.coupon_rate.map(lambda c: f"{Decimal(repr(c)) * 100}%")  # exact, no rounding
+    clean = value_portfolio(bonds, trades, VD).valuations
+    got = value_portfolio(messy, trades, VD).valuations
+    pd.testing.assert_frame_equal(clean, got, atol=1e-6, rtol=1e-9)
+
+
+def test_wilson_interval_matches_reference_values():
+    lo, hi = wilson_interval(90, 100)
+    assert (lo, hi) == pytest.approx((0.8256, 0.9448), abs=1e-4)
+    assert wilson_interval(0, 50)[0] == 0.0 and wilson_interval(50, 50)[1] == 1.0
+    assert np.isnan(wilson_interval(0, 0)).all()
+
+
+def test_wilson_interval_narrows_with_sample_size():
+    small, large = wilson_interval(90, 100), wilson_interval(900, 1000)
+    assert (large[1] - large[0]) < (small[1] - small[0]) / 2
+
+
+def test_effective_sample_size_formula():
+    ones = np.ones(10)
+    assert effective_sample_size(ones, np.array([1.0]))[0] == pytest.approx(11.0)  # equal weights: n + 1
+    assert effective_sample_size(ones, np.array([1e6]))[0] == pytest.approx(1.0, abs=1e-3)  # one weight dominates
+    skewed = effective_sample_size(np.r_[np.ones(9), 50.0], np.array([1.0]))[0]
+    assert 1.0 < skewed < 11.0
+
+
+def test_valuations_report_ess_and_flag(universe):
+    bonds, trades, _, _ = universe
+    v = value_portfolio(bonds, trades, VD).valuations
+    assert np.isfinite(v.calib_ess).all() and (v.calib_ess > 0).all()
+    assert (v.low_ess == (v.calib_ess < MIN_ESS)).all()
+
+
+def test_ess_is_exact_calibration_size_without_weights(universe):
+    bonds, trades, _, _ = universe
+    res = value_portfolio(bonds, trades, VD, shift_correction=False)
+    assert (res.valuations.calib_ess == res.model.n_cal_).all()
+
+
+def test_metrics_carry_coverage_interval(tmp_path):
+    assert main(["demo", "--data", str(tmp_path / "d"), "--out", str(tmp_path / "o"), "--issuers", "300"]) == 0
+    ev = json.loads((tmp_path / "o" / "metrics.json").read_text())["evaluation"]
+    for m in (*ev["spread_bps"].values(), ev["price"]):
+        lo, hi = m["coverage_ci95"]
+        assert 0 <= lo <= m["coverage"] <= hi <= 1
+
+
+def test_excel_style_files_give_identical_valuations(tmp_path):
+    """BOM, shouting headers, padded ids and dd/mm/yyyy dates must not change a single output byte."""
+    write_universe(tmp_path / "clean", n_issuers=150, seed=8)
+    messy = tmp_path / "messy"
+    messy.mkdir()
+    bonds = pd.read_csv(tmp_path / "clean" / "bonds.csv", dtype=str)
+    for col in ("issue_date", "maturity"):
+        bonds[col] = pd.to_datetime(bonds[col]).dt.strftime("%d/%m/%Y")
+    bonds["bond_id"] = " " + bonds.bond_id + " "
+    bonds.columns = [c.upper() + " " for c in bonds.columns]
+    trades = pd.read_csv(tmp_path / "clean" / "trades.csv", dtype=str)
+    trades["bond_id"] = " " + trades.bond_id + " "
+    trades.columns = ["Bond_ID", "Clean_Price"]
+    bonds.to_csv(messy / "bonds.csv", index=False, encoding="utf-8-sig")
+    trades.to_csv(messy / "trades.csv", index=False, encoding="utf-8-sig")
+    (messy / "curve.csv").write_bytes(codecs.BOM_UTF8 + (tmp_path / "clean" / "curve.csv").read_bytes())
+    for name in ("clean", "messy"):
+        assert main(["value", "--data", str(tmp_path / name), "--out", str(tmp_path / ("out_" + name))]) == 0
+    a = (tmp_path / "out_clean" / "valuations.csv").read_bytes()
+    assert a == (tmp_path / "out_messy" / "valuations.csv").read_bytes()
+    assert (tmp_path / "out_messy" / "rejected.csv").read_text().strip() == (tmp_path / "out_clean" / "rejected.csv").read_text().strip()

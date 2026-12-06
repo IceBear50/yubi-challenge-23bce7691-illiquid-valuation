@@ -22,7 +22,9 @@ CAL_ALPHAS = [0.5, 0.4, 0.3, 0.2, 0.1, 0.05]
 VALUATION_COLUMNS = [
     "bond_id", "rating", "sector", "tenor_years", "spread_bps", "spread_lo_bps", "spread_hi_bps", "ytm",
     "clean_price", "price_lo", "price_hi", "accrued", "mod_duration", "confidence", "interval_unbounded",
+    "calib_ess", "low_ess",
 ]
+MIN_ESS = 50.0  # below this the conformal quantile rests on too little calibration evidence to trust
 
 
 @dataclass
@@ -34,6 +36,7 @@ class ValuationResult:
     train_spreads: pd.Series
     timings: dict
     rejected: pd.DataFrame
+    bonds: pd.DataFrame  # validated bonds (typed dates, canonical labels)
 
 
 def spread_to_clean(bond_row, spread_bps: float, valuation_date: date, curve: NelsonSiegelCurve) -> float:
@@ -81,13 +84,25 @@ def value_portfolio(bonds: pd.DataFrame, trades: pd.DataFrame, valuation_date: d
             ytm=y, clean_price=price, price_lo=price_lo, price_hi=price_hi,
             accrued=b.accrued_interest(valuation_date), mod_duration=b.modified_duration(y, valuation_date),
             confidence=1 - alpha, interval_unbounded=bool(p.unbounded),
+            calib_ess=p.ess, low_ess=bool(p.ess < MIN_ESS),
         ))
     val = pd.DataFrame(rows, columns=VALUATION_COLUMNS)
     t4 = time.perf_counter()
     timings = dict(spread_extraction_s=t1 - t0, features_s=t2 - t1, fit_s=t3 - t2, pricing_s=t4 - t3,
                    total_s=t4 - t0, n_traded=len(spreads), n_targets=len(X_tgt),
                    n_rejected=len(rejected))
-    return ValuationResult(val, model, baseline, F, spreads, timings, rejected)
+    return ValuationResult(val, model, baseline, F, spreads, timings, rejected, bonds)
+
+
+def wilson_interval(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for a proportion (well behaved near 0 and 1, unlike the normal one)."""
+    if n == 0:
+        return (float("nan"), float("nan"))
+    p = successes / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (float(centre - half), float(centre + half))
 
 
 def _interval_metrics(y, lo, hi, pt, alpha):
@@ -97,7 +112,8 @@ def _interval_metrics(y, lo, hi, pt, alpha):
     # Winkler / interval score (lower is better): width + 2/alpha * miss distance
     # np.where (not multiply-by-mask) so an unbounded side (inf) never produces inf*0 = nan
     winkler = width + (2 / alpha) * (np.where(y < lo, lo - y, 0.0) + np.where(y > hi, y - hi, 0.0))
-    return dict(coverage=float(inside.mean()), median_width=float(np.median(width)),
+    ci = wilson_interval(int(inside.sum()), len(inside))
+    return dict(coverage=float(inside.mean()), coverage_ci95=list(ci), median_width=float(np.median(width)),
                 mean_winkler=float(np.mean(winkler)), mae=float(np.mean(np.abs(y - pt))),
                 rmse=float(np.sqrt(np.mean((y - pt) ** 2))))
 
@@ -106,7 +122,7 @@ def evaluate(res: ValuationResult, bonds: pd.DataFrame, truth: pd.DataFrame, val
              alpha: float, curve: NelsonSiegelCurve | None = None) -> dict:
     """Score target valuations against hidden realised prices (synthetic ground truth)."""
     curve = curve or NelsonSiegelCurve()
-    bonds = bonds[bonds.bond_id.isin(res.features.index)]  # rejected rows cannot be scored
+    bonds = res.bonds  # validated rows only: rejected bonds cannot be scored
     true_s = observed_spreads(bonds, truth, valuation_date, curve)
     v = res.valuations.set_index("bond_id")
     common = v.index.intersection(true_s.index)
@@ -181,7 +197,7 @@ def run(data_dir: Path, out_dir: Path, valuation_date: date, alpha: float, seed:
     report = {"curve": curve_info, "timings": res.timings, "pricing_throughput": pricing_throughput(validate_bonds(bonds, valuation_date)[0], valuation_date)}
     truth_path = data_dir / "truth.csv"
     if truth_path.exists():
-        truth = pd.read_csv(truth_path, dtype={"bond_id": str})
+        truth = load_trades(truth_path)
         if truth.bond_id.isin(res.valuations.bond_id).any():  # nothing to score otherwise
             report["evaluation"] = evaluate(res, bonds, truth, valuation_date, alpha, curve)
     (out_dir / "metrics.json").write_text(json.dumps(report, indent=2))

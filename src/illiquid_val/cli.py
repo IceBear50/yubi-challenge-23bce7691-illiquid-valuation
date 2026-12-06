@@ -29,11 +29,13 @@ def _print_summary(report: dict) -> None:
         return
     a = ev["alpha"]
     print(f"\nOut-of-sample evaluation on {ev['n_evaluated']} illiquid bonds (target coverage {1 - a:.0%})")
-    print(f"{'method':<24}{'coverage':>10}{'med width':>12}{'MAE':>9}{'Winkler':>10}   (spread, bps)")
+    print(f"{'method':<24}{'coverage':>10}{'95% CI':>17}{'med width':>12}{'MAE':>9}{'Winkler':>10}   (spread, bps)")
     for name, m in ev["spread_bps"].items():
-        print(f"{name:<24}{m['coverage']:>10.3f}{m['median_width']:>12.1f}{m['mae']:>9.1f}{m['mean_winkler']:>10.1f}")
+        lo, hi = m["coverage_ci95"]
+        print(f"{name:<24}{m['coverage']:>10.3f}{f'[{lo:.3f}, {hi:.3f}]':>17}{m['median_width']:>12.1f}"
+              f"{m['mae']:>9.1f}{m['mean_winkler']:>10.1f}")
     p = ev["price"]
-    print(f"\nPrice space: coverage {p['coverage']:.3f}, MAE {p['mae']:.3f}, median width {p['median_width']:.3f} (per 100 face)")
+    print(f"\nPrice space: coverage {p['coverage']:.3f} (95% CI {p['coverage_ci95'][0]:.3f}-{p['coverage_ci95'][1]:.3f}), MAE {p['mae']:.3f}, median width {p['median_width']:.3f} (per 100 face)")
     print("\nCalibration curve (nominal -> empirical):")
     for name, pts in ev["calibration_curve"].items():
         print(f"  {name:<22} " + "  ".join(f"{q['nominal']:.2f}->{q['empirical']:.3f}" for q in pts))

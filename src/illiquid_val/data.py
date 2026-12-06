@@ -27,7 +27,7 @@ import pandas as pd
 from .bond import Bond
 from .curve import NelsonSiegelCurve
 from .ratings import RATINGS
-from .validate import check_schema
+from .validate import check_schema, read_csv
 
 RATING_WEIGHTS = np.array([18, 10, 12, 9, 8, 8, 6, 6, 6, 5, 7, 5], dtype=float)
 
@@ -153,17 +153,17 @@ def write_universe(out_dir: Path, **kwargs) -> None:
 
 def load_bonds(path: Path) -> pd.DataFrame:
     """Read a bonds file and check its schema. Row-level checks happen in ``validate_bonds``."""
-    df = pd.read_csv(path, dtype={"bond_id": str, "issuer_id": str})
+    df = read_csv(path, dtype=str)  # keep everything as text; validate_bonds parses and checks each field
     check_schema(df)
-    for col in ("issue_date", "maturity"):
-        # unparseable dates become NaT, so the row is rejected later instead of failing the file
-        df[col] = pd.to_datetime(df[col], errors="coerce", format="ISO8601").dt.date
+    for col in ("bond_id", "issuer_id"):
+        df[col] = df[col].str.strip()
     return df
 
 
 def load_trades(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path, dtype={"bond_id": str})
+    df = read_csv(path, dtype={"bond_id": str})
     missing = {"bond_id", "clean_price"} - set(df.columns)
     if missing:
         raise ValueError(f"trades file missing columns: {sorted(missing)}")
+    df["bond_id"] = df.bond_id.str.strip()
     return df

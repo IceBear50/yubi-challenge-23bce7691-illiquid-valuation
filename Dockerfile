@@ -10,5 +10,5 @@ COPY pyproject.toml ./
 COPY src ./src
 COPY tests ./tests
 
-# Default: run the invariant test suite, then the full end-to-end demo (generate -> value -> evaluate)
-CMD ["sh", "-c", "pytest && python -m illiquid_val demo --data /app/data/sample --out /app/output"]
+# Default: run the invariant tests (all but the two slow multi-universe statistical ones), then the full end-to-end demo (generate -> value -> evaluate)
+CMD ["sh", "-c", "pytest -m 'not slow' && python -m illiquid_val demo --data /app/data/sample --out /app/output"]

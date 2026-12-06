@@ -13,11 +13,13 @@ so coverage on them is approximate and measured empirically).
 docker build -t yubi-illiquid-val . && docker run --rm yubi-illiquid-val
 ```
 
-This builds the pinned container, runs the test suite, generates sample data, values it and prints the evaluation.
+This builds the pinned container, runs the invariant tests, generates sample data, values it and prints the evaluation.
+The two slow statistical tests (multi-universe coverage, about 30 s) are skipped here to stay inside the time limit;
+run everything with `docker run --rm yubi-illiquid-val pytest` (159 tests, about 65 s).
 `make run` does the same and also copies the outputs to `./output`.
 
 Without Docker (Python 3.13): `make local`, or after installing `requirements.lock`, run `make test && make demo`.
-On a 20-core laptop under Docker, a no-cache build takes about 80 s and the run (tests + demo) about 70 s. The evaluation is printed to the terminal. With `make run` (or `-v "$PWD/output:/app/output"` added to `docker run`),
+On a 20-core laptop under Docker, a no-cache build takes about 80 s and the default run (tests + demo) about 40 s. The evaluation is printed to the terminal. With `make run` (or `-v "$PWD/output:/app/output"` added to `docker run`),
 the files `valuations.csv`, `rejected.csv` and `metrics.json` are also written to `./output`.
 
 ## Execution flow
@@ -60,7 +62,12 @@ python -m illiquid_val value --no-shift-correction             # ablation
 | `truth.csv` (optional) | bond_id, clean_price. If present, out-of-sample metrics are computed |
 | `curve.csv` (recommended) | tenor_years, yield (decimal), at least 4 tenors. G-sec benchmark for the valuation date, fitted with Nelson-Siegel. Without it a built-in default is used |
 
-Dates must be ISO (`YYYY-MM-DD`). A bond with invalid terms (matured, not yet issued, unknown rating or day count,
+Real-world spellings are accepted: ratings such as `[ICRA]AA+ (CE)`, `CRISIL AA/Stable` or `AA PLUS` (anything weaker
+than BB+ is bucketed with B), day counts such as `Actual/365 (Fixed)` or `ACT/ACT` (read as ICMA), frequencies such as
+`Semi-Annual`, coupons such as `8.25%`, ISO or day-first dates (`15/03/2030`), Excel CSVs with a BOM, and any header case.
+Each valuation row also carries `calib_ess`, the effective calibration sample size behind its interval, and
+`low_ess` when it is below 50. `metrics.json` reports Wilson 95% intervals around every coverage figure.
+A bond with invalid terms (matured, not yet issued, unknown rating or day count,
 missing or out-of-range numbers) is listed with its reasons in `output/rejected.csv`; all other bonds are still valued.
 A print implying a spread at or below -100 bps is dropped and logged, and that bond gets a model price. Missing
 columns, duplicate `bond_id`s, an unusable `curve.csv`, fewer than 50 usable traded bonds, or so many impossible
