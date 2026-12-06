@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from illiquid_val.cli import main
-from illiquid_val.curve import NelsonSiegelCurve
+from illiquid_val.curve import NelsonSiegelCurve, fit_nelson_siegel, load_curve
 from illiquid_val.data import DEFAULT_VALUATION_DATE as VD
 from illiquid_val.data import generate_universe, load_bonds, write_universe
 from illiquid_val.features import build_features, observed_spreads
@@ -199,3 +199,51 @@ def test_shift_correction_improves_coverage_under_strong_selection_bias():
             bucket.append(((y >= p.spread_lo) & (y <= p.spread_hi)).mean())
     assert np.mean(weighted) >= 0.87, weighted
     assert np.mean(weighted) - np.mean(unweighted) >= 0.008, (weighted, unweighted)
+
+
+# ---------------------------------------------------------------- bad prints and benchmark curve
+def test_one_impossible_print_does_not_stop_the_run(small_universe):
+    """A price far above what any plausible spread allows used to abort the whole valuation."""
+    bonds, trades, _, _ = small_universe
+    maturity = bonds.set_index("bond_id").maturity
+    victim = min(trades.bond_id, key=lambda i: maturity[i])  # shortest bond: most sensitive
+    bad = trades.copy()
+    bad.loc[bad.bond_id == victim, "clean_price"] = 130.0
+    res = value_portfolio(bonds, bad, VD)
+    assert victim not in res.train_spreads.index
+    assert victim in set(res.valuations.bond_id)  # still gets a model price
+
+
+TENORS = np.array([0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 30], dtype=float)
+LOW_RATES = NelsonSiegelCurve(0.040, -0.008, 0.006, 2.5)
+
+
+@pytest.mark.parametrize("market", [NelsonSiegelCurve(), LOW_RATES, NelsonSiegelCurve(0.060, 0.025, -0.010, 1.5)])
+def test_curve_fit_recovers_the_market_curve(market):
+    fitted, rmse = fit_nelson_siegel(TENORS, market.yield_at(TENORS))
+    grid = np.linspace(0.1, 30, 100)
+    assert rmse < 0.01
+    assert np.max(np.abs(fitted.yield_at(grid) - market.yield_at(grid))) < 1e-6
+
+
+@pytest.mark.parametrize("rows,message", [
+    ("1,0.06\n2,0.065\n3,0.07", "at least 4"),
+    ("1,6.0\n2,6.5\n3,7.0\n5,7.1", "decimals"),
+    ("-1,0.06\n2,0.065\n3,0.07\n5,0.071", "positive"),
+    ("1,abc\n2,0.065\n3,0.07\n5,0.071", "finite"),
+])
+def test_bad_curve_file_is_rejected(tmp_path, rows, message):
+    (tmp_path / "curve.csv").write_text("tenor_years,yield\n" + rows + "\n")
+    with pytest.raises(ValueError, match=message):
+        load_curve(tmp_path / "curve.csv")
+
+
+def test_curve_file_makes_a_low_rate_market_work(tmp_path):
+    write_universe(tmp_path / "d", n_issuers=200, seed=6, curve=LOW_RATES)
+    args = ["value", "--data", str(tmp_path / "d"), "--out", str(tmp_path / "o")]
+    assert main(args) == 0
+    info = json.loads((tmp_path / "o" / "metrics.json").read_text())["curve"]
+    assert info["source"] == "curve.csv" and info["beta0"] == pytest.approx(0.040, abs=1e-6)
+    (tmp_path / "d" / "curve.csv").unlink()  # the default curve is far too high for this market
+    with pytest.raises(ValueError, match="supply curve.csv"):
+        main(args)

@@ -14,6 +14,7 @@ Output schema (also the schema accepted for external data):
                day_count, issue_size_cr
   trades.csv : bond_id, clean_price              (observed prints on the valuation date)
   truth.csv  : bond_id, clean_price              (hidden; only for evaluating target bonds)
+  curve.csv  : tenor_years, yield                (benchmark G-sec points; optional)
 """
 from __future__ import annotations
 
@@ -145,6 +146,9 @@ def write_universe(out_dir: Path, **kwargs) -> None:
     trades.to_csv(out_dir / "trades.csv", index=False)
     truth.to_csv(out_dir / "truth.csv", index=False)
     latent.to_csv(out_dir / "latent.csv", index=False)
+    curve = kwargs.get("curve") or NelsonSiegelCurve()
+    tenors = np.array([0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 30], dtype=float)
+    pd.DataFrame({"tenor_years": tenors, "yield": curve.yield_at(tenors)}).to_csv(out_dir / "curve.csv", index=False)
 
 
 def load_bonds(path: Path) -> pd.DataFrame:

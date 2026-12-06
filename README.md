@@ -17,7 +17,8 @@ This builds the pinned container, runs the test suite, generates sample data, va
 `make run` does the same and also copies the outputs to `./output`.
 
 Without Docker (Python 3.13): `make local`, or after installing `requirements.lock`, run `make test && make demo`.
-On a 20-core laptop under Docker, a no-cache build takes about 80 s and the run (tests + demo) about 70 s. Outputs go to `output/valuations.csv` and `output/metrics.json`.
+On a 20-core laptop under Docker, a no-cache build takes about 80 s and the run (tests + demo) about 70 s. The evaluation is printed to the terminal. With `make run` (or `-v "$PWD/output:/app/output"` added to `docker run`),
+the files `valuations.csv`, `rejected.csv` and `metrics.json` are also written to `./output`.
 
 ## Execution flow
 
@@ -57,10 +58,13 @@ python -m illiquid_val value --no-shift-correction             # ablation
 | `bonds.csv` | bond_id, issuer_id, sector, rating, issue_date, maturity, coupon_rate (decimal), frequency (1/2/4/12), day_count, issue_size_cr |
 | `trades.csv` | bond_id, clean_price (per 100 face). Duplicate prints are collapsed to their median; invalid prints are dropped and logged |
 | `truth.csv` (optional) | bond_id, clean_price. If present, out-of-sample metrics are computed |
+| `curve.csv` (recommended) | tenor_years, yield (decimal), at least 4 tenors. G-sec benchmark for the valuation date, fitted with Nelson-Siegel. Without it a built-in default is used |
 
 Dates must be ISO (`YYYY-MM-DD`). A bond with invalid terms (matured, not yet issued, unknown rating or day count,
 missing or out-of-range numbers) is listed with its reasons in `output/rejected.csv`; all other bonds are still valued.
-Missing columns, duplicate `bond_id`s, or fewer than 50 usable traded bonds stop the run with an error.
+A print implying a spread at or below -100 bps is dropped and logged, and that bond gets a model price. Missing
+columns, duplicate `bond_id`s, an unusable `curve.csv`, fewer than 50 usable traded bonds, or so many impossible
+prints that the curve must be wrong stop the run with an error.
 
 ## Layout
 

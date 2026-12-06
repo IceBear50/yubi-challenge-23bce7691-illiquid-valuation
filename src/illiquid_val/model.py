@@ -30,9 +30,9 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .features import CATEGORICAL, FEATURES, TENOR_BUCKETS
+from .features import CATEGORICAL, FEATURES, MIN_SPREAD_BPS, TENOR_BUCKETS
 
-SHIFT = 100.0           # bps; spreads are floored at -50 so z is always defined
+SHIFT = -MIN_SPREAD_BPS  # bps; lower spreads are filtered out earlier, so z is always defined
 W_CLIP = (0.02, 50.0)   # bound on likelihood-ratio weights (documented trade-off: variance vs bias)
 
 

@@ -25,6 +25,8 @@ log = logging.getLogger(__name__)
 SECTOR_CODE = {s: i for i, s in enumerate(SECTORS)}
 DC_CODE = {"ACT/365F": 0, "ACT/ACT-ICMA": 1, "30/360": 2, "ACT/360": 3, "30E/360": 4}
 TENOR_BUCKETS = [0, 1, 3, 5, 10, np.inf]
+MIN_SPREAD_BPS = -100.0  # a credit spread at or below this is a bad print, not a market level
+MAX_BAD_SHARE = 0.10     # more bad prints than this means the benchmark curve itself is wrong
 
 FEATURES = [
     "rating_ord", "tenor", "age", "log_size", "coupon_rate", "coupon_spread_bps", "frequency",
@@ -55,7 +57,7 @@ def observed_spreads(bonds: pd.DataFrame, trades: pd.DataFrame, valuation_date: 
         log.warning("dropping %d trades for unknown or rejected bond_ids", len(t) - len(known))
     lookup = bonds.set_index("bond_id")
     out = {}
-    dropped = 0
+    dropped = implausible = 0
     for bid in known:
         row = lookup.loc[bid]
         try:
@@ -64,7 +66,16 @@ def observed_spreads(bonds: pd.DataFrame, trades: pd.DataFrame, valuation_date: 
         except ValueError:
             dropped += 1
             continue
-        out[bid] = (y - curve.yield_at(b.years_to_maturity(valuation_date))) * 1e4
+        spread = (y - curve.yield_at(b.years_to_maturity(valuation_date))) * 1e4
+        if spread <= MIN_SPREAD_BPS:
+            implausible += 1
+            continue
+        out[bid] = spread
+    if implausible > max(5, MAX_BAD_SHARE * len(known)):
+        raise ValueError(f"{implausible} of {len(known)} prints imply spreads below {MIN_SPREAD_BPS:.0f} bps: "
+                         "the benchmark curve does not match this market (supply curve.csv)")
+    if implausible:
+        log.warning("dropped %d prints implying spreads below %.0f bps", implausible, MIN_SPREAD_BPS)
     if dropped:
         log.warning("dropped %d unpriceable trades", dropped)
     return pd.Series(out, name="spread_bps", dtype=float)

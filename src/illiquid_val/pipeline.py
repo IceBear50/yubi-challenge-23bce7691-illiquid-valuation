@@ -4,14 +4,14 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from .curve import NelsonSiegelCurve
+from .curve import NelsonSiegelCurve, load_curve
 from .data import load_bonds, load_trades
 from .features import build_features, observed_spreads, to_bond
 from .model import ConformalSpreadModel, MatrixPricingBaseline
@@ -167,14 +167,22 @@ def run(data_dir: Path, out_dir: Path, valuation_date: date, alpha: float, seed:
     out_dir.mkdir(parents=True, exist_ok=True)
     bonds = load_bonds(data_dir / "bonds.csv")
     trades = load_trades(data_dir / "trades.csv")
-    res = value_portfolio(bonds, trades, valuation_date, alpha, seed, shift_correction)
+    curve_path = data_dir / "curve.csv"
+    if curve_path.exists():
+        curve, rmse = load_curve(curve_path)
+        curve_info = {"source": "curve.csv", "fit_rmse_bps": rmse, **asdict(curve)}
+    else:
+        log.warning("no curve.csv in %s: using the built-in default benchmark curve", data_dir)
+        curve = NelsonSiegelCurve()
+        curve_info = {"source": "built-in default", **asdict(curve)}
+    res = value_portfolio(bonds, trades, valuation_date, alpha, seed, shift_correction, curve)
     res.valuations.to_csv(out_dir / "valuations.csv", index=False, float_format="%.6f")
     res.rejected.to_csv(out_dir / "rejected.csv", index=False)
-    report = {"timings": res.timings, "pricing_throughput": pricing_throughput(validate_bonds(bonds, valuation_date)[0], valuation_date)}
+    report = {"curve": curve_info, "timings": res.timings, "pricing_throughput": pricing_throughput(validate_bonds(bonds, valuation_date)[0], valuation_date)}
     truth_path = data_dir / "truth.csv"
     if truth_path.exists():
         truth = pd.read_csv(truth_path, dtype={"bond_id": str})
         if truth.bond_id.isin(res.valuations.bond_id).any():  # nothing to score otherwise
-            report["evaluation"] = evaluate(res, bonds, truth, valuation_date, alpha)
+            report["evaluation"] = evaluate(res, bonds, truth, valuation_date, alpha, curve)
     (out_dir / "metrics.json").write_text(json.dumps(report, indent=2))
     return report
